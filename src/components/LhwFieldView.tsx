@@ -14,6 +14,7 @@ import {
 } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { calculateMuacTriage, ChildRecord } from "@/lib/triage";
+import { sindhiToUrduReadable } from "@/lib/speech";
 import {
   Wifi,
   WifiOff,
@@ -28,6 +29,7 @@ import {
   Utensils,
   Volume2,
   Square,
+  Headphones,
 } from "lucide-react";
 
 type Lang = "en" | "ur" | "sd";
@@ -88,6 +90,13 @@ const UI_TEXT = {
     queued: "Queued Offline",
     listenBtn: "Listen",
     stopBtn: "Stop",
+    generatePlan: "Generate Sindh Diet Plan",
+    regeneratePlan: "Regenerate Diet Plan",
+    generating: "Generating...",
+    listenIn: "Listen to diet plan in:",
+    loadingAudio: "Preparing audio...",
+    nowPlaying: "Now playing",
+    langNames: { en: "English", ur: "اردو", sd: "سنڌي" },
     noVoiceNotice:
       "No matching voice found on this device—text is shown in script above.",
   },
@@ -113,6 +122,13 @@ const UI_TEXT = {
     queued: "آف لائن محفوظ",
     listenBtn: "سنیں",
     stopBtn: "روکیں",
+    generatePlan: "غذائی منصوبہ بنائیں",
+    regeneratePlan: "نیا غذائی منصوبہ بنائیں",
+    generating: "تیار ہو رہا ہے...",
+    listenIn: "غذائی منصوبہ سنیں:",
+    loadingAudio: "آڈیو تیار ہو رہی ہے...",
+    nowPlaying: "چل رہا ہے",
+    langNames: { en: "English", ur: "اردو", sd: "سنڌي" },
     noVoiceNotice:
       "اس ڈیوائس پر اردو آواز دستیاب نہیں ہے—متن اوپر تحریری صورت میں موجود ہے۔",
   },
@@ -138,6 +154,13 @@ const UI_TEXT = {
     queued: "آف لائن محفوظ",
     listenBtn: "ٻڌو",
     stopBtn: "روڪيو",
+    generatePlan: "غذائي رٿا ٺاهيو",
+    regeneratePlan: "نئين غذائي رٿا ٺاهيو",
+    generating: "تيار ٿي رهي آهي...",
+    listenIn: "غذائي رٿا ٻڌو:",
+    loadingAudio: "آڊيو تيار ٿي رهي آهي...",
+    nowPlaying: "هلي رهيو آهي",
+    langNames: { en: "English", ur: "اردو", sd: "سنڌي" },
     noVoiceNotice:
       "هن ڊوائيس تي سنڌي آواز موجود ناهي—متن مٿي لکيل صورت ۾ ڏيکاريل آهي.",
   },
@@ -165,15 +188,22 @@ export default function LhwFieldView() {
 
   // Diet plan & audio states
   const [generatingId, setGeneratingId] = useState<string | null>(null);
-  const [speakingId, setSpeakingId] = useState<string | null>(null);
+  // speakingKey / loadingKey are `${recordId}:${lang}`
+  const [speakingKey, setSpeakingKey] = useState<string | null>(null);
+  const [loadingKey, setLoadingKey] = useState<string | null>(null);
+  const [audioProgress, setAudioProgress] = useState<number>(0);
+  const [planViewLang, setPlanViewLang] = useState<Record<string, Lang>>({});
   const [dietNotice, setDietNotice] = useState<string>("");
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioCacheRef = useRef<Map<string, string>>(new Map());
+  const playTokenRef = useRef<number>(0);
 
   const t = UI_TEXT[lang];
   const parsedMuac = parseFloat(muacCm) || 0;
   const liveTriage = calculateMuacTriage(parsedMuac);
 
   const stopAllAudio = () => {
+    playTokenRef.current += 1; // cancel any in-flight audio request
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       window.speechSynthesis.cancel();
     }
@@ -182,7 +212,9 @@ export default function LhwFieldView() {
       audioRef.current.currentTime = 0;
       audioRef.current = null;
     }
-    setSpeakingId(null);
+    setSpeakingKey(null);
+    setLoadingKey(null);
+    setAudioProgress(0);
   };
 
   useEffect(() => {
@@ -308,7 +340,7 @@ export default function LhwFieldView() {
 
   const handleDelete = async (id?: string) => {
     if (!id) return;
-    if (speakingId === id) {
+    if (speakingKey?.startsWith(`${id}:`) || loadingKey?.startsWith(`${id}:`)) {
       stopAllAudio();
     }
     try {
@@ -318,21 +350,30 @@ export default function LhwFieldView() {
     }
   };
 
+  const getPlanText = (rec: ChildRecord, planLang: Lang): string =>
+    (planLang === "ur"
+      ? rec.dietPlanUrdu
+      : planLang === "sd"
+      ? rec.dietPlanSindhi
+      : rec.dietPlanEn) || "";
+
   const speakByLanguage = async (
     recordId: string,
     textToSpeak: string,
     targetLang: Lang
   ) => {
     if (!textToSpeak.trim()) return;
+    const key = `${recordId}:${targetLang}`;
 
-    if (speakingId === recordId) {
+    // Tapping the active language again stops playback.
+    if (speakingKey === key || loadingKey === key) {
       stopAllAudio();
       return;
     }
 
     stopAllAudio();
     setDietNotice("");
-
+    const token = playTokenRef.current;
     const cfg = LANG_VOICE_CONFIG[targetLang];
 
     const tryBrowserSpeech = () => {
@@ -340,13 +381,25 @@ export default function LhwFieldView() {
         return false;
       }
       const voices = window.speechSynthesis.getVoices();
-      const matchedVoice = voices.find((v) =>
-        cfg.codes.some((code) =>
+      // Prefer a voice in the target language; for Sindhi, the codes list
+      // falls back to an Urdu voice, which reads transliterated Sindhi well.
+      let matchedVoice: SpeechSynthesisVoice | undefined;
+      for (const code of cfg.codes) {
+        matchedVoice = voices.find((v) =>
           v.lang.toLowerCase().startsWith(code.toLowerCase())
-        )
-      );
+        );
+        if (matchedVoice) break;
+      }
+      if (!matchedVoice) return false;
 
-      const utterance = new SpeechSynthesisUtterance(textToSpeak);
+      const spoken =
+        targetLang === "sd" &&
+        matchedVoice &&
+        !matchedVoice.lang.toLowerCase().startsWith("sd")
+          ? sindhiToUrduReadable(textToSpeak)
+          : textToSpeak;
+
+      const utterance = new SpeechSynthesisUtterance(spoken);
       if (matchedVoice) {
         utterance.voice = matchedVoice;
         utterance.lang = matchedVoice.lang;
@@ -356,28 +409,56 @@ export default function LhwFieldView() {
       utterance.rate = cfg.rate;
       utterance.pitch = cfg.pitch;
       utterance.volume = cfg.volume;
-      utterance.onend = () => setSpeakingId(null);
+      utterance.onend = () => setSpeakingKey(null);
       utterance.onerror = () => {
-        setSpeakingId(null);
+        setSpeakingKey(null);
         setDietNotice(t.noVoiceNotice);
       };
 
-      setSpeakingId(recordId);
+      setSpeakingKey(key);
       window.speechSynthesis.speak(utterance);
       return true;
     };
 
-    // 1. For English, use browser SpeechSynthesis directly
-    if (targetLang === "en") {
-      if (!tryBrowserSpeech()) {
-        setDietNotice(t.noVoiceNotice);
+    const playAudioUrl = async (url: string) => {
+      const audio = new Audio(url);
+      audio.volume = cfg.volume;
+      audioRef.current = audio;
+      audio.ontimeupdate = () => {
+        if (audio.duration > 0) {
+          setAudioProgress(audio.currentTime / audio.duration);
+        }
+      };
+      audio.onended = () => {
+        setSpeakingKey(null);
+        setAudioProgress(0);
+      };
+      setLoadingKey(null);
+      setSpeakingKey(key);
+      await audio.play();
+    };
+
+    // 1. Replay cached audio instantly (also works offline after first play).
+    const cacheKey = `${key}:${textToSpeak.length}:${textToSpeak.slice(0, 40)}`;
+    const cached = audioCacheRef.current.get(cacheKey);
+    if (cached) {
+      try {
+        await playAudioUrl(cached);
+        return;
+      } catch {
+        audioCacheRef.current.delete(cacheKey);
       }
+    }
+
+    // 2. English: device voice first (fast, works offline).
+    if (targetLang === "en" && tryBrowserSpeech()) {
       return;
     }
 
-    // 2. For Urdu & Sindhi, try /api/speak-plan first when online
+    // 3. Urdu / Sindhi (and English without a device voice): server
+    //    neural voice via /api/speak-plan.
     if (isOnline) {
-      setSpeakingId(recordId);
+      setLoadingKey(key);
       try {
         const res = await fetch("/api/speak-plan", {
           method: "POST",
@@ -385,35 +466,34 @@ export default function LhwFieldView() {
           body: JSON.stringify({ text: textToSpeak, lang: targetLang }),
         });
         const data = await res.json();
+        if (token !== playTokenRef.current) return; // user stopped / switched
 
         if (res.ok && data.audioBase64) {
-          const mimeType = data.mimeType || "audio/mpeg";
-          const audio = new Audio(`data:${mimeType};base64,${data.audioBase64}`);
-          audio.playbackRate = cfg.rate;
-          audio.volume = cfg.volume;
-          audioRef.current = audio;
-          audio.onended = () => {
-            setSpeakingId(null);
-          };
-          audio.onerror = () => {
-            setSpeakingId(null);
-            if (!tryBrowserSpeech()) {
-              setDietNotice(t.noVoiceNotice);
-            }
-          };
-          await audio.play();
+          const url = `data:${data.mimeType || "audio/mpeg"};base64,${
+            data.audioBase64
+          }`;
+          audioCacheRef.current.set(cacheKey, url);
+          await playAudioUrl(url);
           return;
         }
       } catch {
-        // Fall through to browser speechSynthesis fallback
+        // Fall through to browser speech fallback
       }
+      if (token !== playTokenRef.current) return;
+      setLoadingKey(null);
     }
 
-    // 3. Fallback to browser SpeechSynthesis if offline or /api/speak-plan fails
+    // 4. Offline or server failed: try the device voice.
     if (!tryBrowserSpeech()) {
-      setSpeakingId(null);
+      setSpeakingKey(null);
       setDietNotice(t.noVoiceNotice);
     }
+  };
+
+  const handleListen = (rec: ChildRecord, code: Lang) => {
+    if (!rec.id) return;
+    setPlanViewLang((prev) => ({ ...prev, [rec.id!]: code }));
+    speakByLanguage(rec.id, getPlanText(rec, code), code);
   };
 
   const handleGenerateDietPlan = async (rec: ChildRecord) => {
@@ -453,12 +533,95 @@ export default function LhwFieldView() {
         dietPlanUrdu: data.planUr || "",
         dietPlanSindhi: data.planSd || "",
       });
+      setPlanViewLang((prev) => ({ ...prev, [rec.id!]: lang }));
     } catch (err) {
       console.error(err);
       setDietNotice("Network error while generating diet plan.");
     } finally {
       setGeneratingId(null);
     }
+  };
+
+  const renderPlanBox = (rec: ChildRecord) => {
+    const viewLang = planViewLang[rec.id!] || lang;
+    const shownText =
+      getPlanText(rec, viewLang) ||
+      rec.dietPlanUrdu ||
+      rec.dietPlanEn ||
+      "";
+    return (
+      <div className="mt-2 rounded-lg border border-teal-200 bg-white overflow-hidden">
+        {/* Audio language picker: English / Urdu / Sindhi */}
+        <div className="px-2.5 pt-2 pb-1.5 bg-teal-50/70 border-b border-teal-100">
+          <p className="flex items-center gap-1 text-[11px] font-bold text-teal-900 mb-1.5">
+            <Headphones className="w-3.5 h-3.5" />
+            {t.listenIn}
+          </p>
+          <div className="grid grid-cols-3 gap-1.5" dir="ltr">
+            {(["en", "ur", "sd"] as Lang[]).map((code) => {
+              const key = `${rec.id}:${code}`;
+              const text = getPlanText(rec, code);
+              const isPlaying = speakingKey === key;
+              const isLoading = loadingKey === key;
+              return (
+                <button
+                  key={code}
+                  type="button"
+                  disabled={!text}
+                  data-testid={`listen-${code}`}
+                  aria-label={`Listen in ${UI_TEXT.en.langNames[code]}`}
+                  onClick={() => handleListen(rec, code)}
+                  className={`relative overflow-hidden inline-flex items-center justify-center gap-1 text-xs font-bold px-2 py-1.5 rounded-lg border transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                    isPlaying || isLoading
+                      ? "bg-teal-700 border-teal-700 text-white"
+                      : viewLang === code
+                      ? "bg-white border-teal-600 text-teal-900"
+                      : "bg-white border-slate-300 text-slate-700 hover:bg-slate-100"
+                  }`}
+                >
+                  {isPlaying && (
+                    <span
+                      className="absolute inset-y-0 left-0 bg-teal-500/60 transition-[width] duration-200"
+                      style={{ width: `${Math.round(audioProgress * 100)}%` }}
+                    />
+                  )}
+                  <span className="relative inline-flex items-center gap-1">
+                    {isLoading ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : isPlaying ? (
+                      <Square className="w-3 h-3" />
+                    ) : (
+                      <Volume2 className="w-3.5 h-3.5" />
+                    )}
+                    {t.langNames[code]}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          {(loadingKey?.startsWith(`${rec.id}:`) ||
+            speakingKey?.startsWith(`${rec.id}:`)) && (
+            <p className="text-[10px] text-teal-800 mt-1 font-medium">
+              {loadingKey?.startsWith(`${rec.id}:`)
+                ? t.loadingAudio
+                : `${t.nowPlaying}: ${
+                    t.langNames[
+                      (speakingKey!.split(":")[1] as Lang) || "en"
+                    ]
+                  } — ${t.stopBtn} ■`}
+            </p>
+          )}
+        </div>
+        <div
+          dir={viewLang === "ur" || viewLang === "sd" ? "rtl" : "ltr"}
+          className={`p-2.5 text-slate-800 leading-relaxed ${
+            viewLang === "en" ? "text-xs" : "text-sm"
+          }`}
+        >
+          {shownText}
+        </div>
+      </div>
+    );
   };
 
   const badgeColors = {
@@ -754,81 +917,30 @@ export default function LhwFieldView() {
                   </div>
                 </div>
 
-                {/* Localized Sindh Diet Plan & Audio Controls */}
+                {/* Localized Sindh Diet Plan & Trilingual Audio Controls */}
                 <div className="mt-2.5 pt-2.5 border-t border-slate-200">
-                  <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <button
-                      type="button"
-                      disabled={generatingId === rec.id}
-                      onClick={() => handleGenerateDietPlan(rec)}
-                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-teal-800 bg-teal-100/80 hover:bg-teal-200/70 px-2.5 py-1 rounded-lg transition cursor-pointer disabled:opacity-60"
-                    >
-                      {generatingId === rec.id ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Utensils className="w-3.5 h-3.5" />
-                      )}
-                      <span>
-                        {generatingId === rec.id
-                          ? "Generating..."
-                          : rec.dietPlanEn ||
-                            rec.dietPlanUrdu ||
-                            rec.dietPlanSindhi
-                          ? "Regenerate Diet Plan"
-                          : "Generate Sindh Diet Plan"}
-                      </span>
-                    </button>
-
-                    {(rec.dietPlanUrdu ||
-                      rec.dietPlanSindhi ||
-                      rec.dietPlanEn) && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const spokenText =
-                            lang === "ur"
-                              ? rec.dietPlanUrdu || rec.dietPlanEn || ""
-                              : lang === "sd"
-                              ? rec.dietPlanSindhi ||
-                                rec.dietPlanUrdu ||
-                                rec.dietPlanEn ||
-                                ""
-                              : rec.dietPlanEn || "";
-                          speakByLanguage(rec.id!, spokenText, lang);
-                        }}
-                        className="inline-flex items-center gap-1 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 px-2.5 py-1 rounded-lg transition cursor-pointer"
-                      >
-                        {speakingId === rec.id ? (
-                          <>
-                            <Square className="w-3 h-3 text-red-600" />
-                            <span>{t.stopBtn}</span>
-                          </>
-                        ) : (
-                          <>
-                            <Volume2 className="w-3.5 h-3.5 text-teal-700" />
-                            <span>{t.listenBtn}</span>
-                          </>
-                        )}
-                      </button>
+                  <button
+                    type="button"
+                    disabled={generatingId === rec.id}
+                    onClick={() => handleGenerateDietPlan(rec)}
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-teal-800 bg-teal-100/80 hover:bg-teal-200/70 px-2.5 py-1 rounded-lg transition cursor-pointer disabled:opacity-60"
+                  >
+                    {generatingId === rec.id ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Utensils className="w-3.5 h-3.5" />
                     )}
-                  </div>
+                    <span>
+                      {generatingId === rec.id
+                        ? t.generating
+                        : rec.dietPlanEn || rec.dietPlanUrdu || rec.dietPlanSindhi
+                        ? t.regeneratePlan
+                        : t.generatePlan}
+                    </span>
+                  </button>
 
-                  {(rec.dietPlanUrdu ||
-                    rec.dietPlanSindhi ||
-                    rec.dietPlanEn) && (
-                    <div
-                      dir={lang === "ur" || lang === "sd" ? "rtl" : "ltr"}
-                      className="mt-2 p-2.5 rounded-lg bg-white border border-slate-200 text-xs text-slate-800 leading-relaxed"
-                    >
-                      {lang === "ur"
-                        ? rec.dietPlanUrdu || rec.dietPlanEn
-                        : lang === "sd"
-                        ? rec.dietPlanSindhi ||
-                          rec.dietPlanUrdu ||
-                          rec.dietPlanEn
-                        : rec.dietPlanEn}
-                    </div>
-                  )}
+                  {(rec.dietPlanUrdu || rec.dietPlanSindhi || rec.dietPlanEn) &&
+                    renderPlanBox(rec)}
                 </div>
               </div>
             ))}
