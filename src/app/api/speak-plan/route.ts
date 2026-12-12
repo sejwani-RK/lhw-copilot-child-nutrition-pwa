@@ -1,34 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
-
-interface GeminiPart {
-  inlineData?: {
-    data?: string;
-    mimeType?: string;
-  };
-}
-
-interface GeminiAudioResponse {
-  candidates?: Array<{
-    content?: {
-      parts?: GeminiPart[];
-    };
-  }>;
-  error?: {
-    message?: string;
-  };
-}
+import { EdgeTTS } from "edge-tts-universal";
 
 export async function POST(req: NextRequest) {
   try {
-    const apiKey = process.env.GEMINI_API_KEY?.trim();
-    if (!apiKey) {
-      return NextResponse.json(
-        { error: "GEMINI_API_KEY is missing in .env.local" },
-        { status: 500 }
-      );
-    }
+    const body = await req.json();
+    const text = typeof body?.text === "string" ? body.text.trim() : "";
+    const lang = typeof body?.lang === "string" ? body.lang : "";
 
-    const { text, lang } = await req.json();
     if (!text || !lang) {
       return NextResponse.json(
         { error: "text and lang are required" },
@@ -36,68 +14,34 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const languageLabel = lang === "sd" ? "Sindhi" : "Urdu";
-    const promptText = `Read the following ${languageLabel} nutrition guidance clearly, warmly, and at a calm, easy-to-understand pace for a Lady Health Worker and mother in rural Sindh. Speak ONLY the text below with no extra commentary:\n\n${text}`;
+    const safeText = text.slice(0, 1500);
+    const voice = "ur-PK-UzmaNeural";
 
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(
-      apiKey
-    )}`;
-
-    const geminiRes = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [
-          {
-            role: "user",
-            parts: [{ text: promptText }],
-          },
-        ],
-        generationConfig: {
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: {
-                voiceName: "Aoede",
-              },
-            },
-          },
-        },
-      }),
+    const tts = new EdgeTTS(safeText, voice, {
+      rate: "-5%",
+      pitch: "+0Hz",
     });
 
-    const data = (await geminiRes.json()) as GeminiAudioResponse;
+    const result = await tts.synthesize();
+    const arrayBuffer = await result.audio.arrayBuffer();
 
-    if (!geminiRes.ok) {
+    if (!arrayBuffer || arrayBuffer.byteLength === 0) {
       return NextResponse.json(
-        { error: data.error?.message || "Gemini audio request failed" },
-        { status: geminiRes.status }
-      );
-    }
-
-    const parts = data.candidates?.[0]?.content?.parts ?? [];
-    const audioPart = parts.find(
-      (
-        part
-      ): part is GeminiPart & { inlineData: { data: string; mimeType?: string } } =>
-        Boolean(part.inlineData?.data)
-    );
-
-    if (!audioPart) {
-      return NextResponse.json(
-        { error: "No audio returned by model" },
+        { error: "TTS returned empty audio" },
         { status: 502 }
       );
     }
 
+    const audioBase64 = Buffer.from(arrayBuffer).toString("base64");
+
     return NextResponse.json({
-      audioBase64: audioPart.inlineData.data,
-      mimeType: audioPart.inlineData.mimeType || "audio/pcm;rate=24000",
+      audioBase64,
+      mimeType: "audio/mpeg",
     });
   } catch (error: unknown) {
     const message =
       error instanceof Error ? error.message : "Failed to synthesize speech";
-    console.error("Speak plan error:", error);
+    console.error("Speak-plan TTS error:", message);
     return NextResponse.json({ error: message }, { status: 500 });
   }
 }

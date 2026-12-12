@@ -173,43 +173,6 @@ export default function LhwFieldView() {
   const parsedMuac = parseFloat(muacCm) || 0;
   const liveTriage = calculateMuacTriage(parsedMuac);
 
-  const pcmBase64ToWavUrl = (base64Pcm: string, sampleRate = 24000): string => {
-    const binary = atob(base64Pcm);
-    const numSamples = binary.length / 2;
-    const buffer = new ArrayBuffer(44 + numSamples * 2);
-    const view = new DataView(buffer);
-
-    const writeString = (offset: number, str: string) => {
-      for (let i = 0; i < str.length; i++) {
-        view.setUint8(offset + i, str.charCodeAt(i));
-      }
-    };
-
-    writeString(0, "RIFF");
-    view.setUint32(4, 36 + numSamples * 2, true);
-    writeString(8, "WAVE");
-    writeString(12, "fmt ");
-    view.setUint32(16, 16, true);
-    view.setUint16(20, 1, true);
-    view.setUint16(22, 1, true);
-    view.setUint32(24, sampleRate, true);
-    view.setUint32(28, sampleRate * 2, true);
-    view.setUint16(32, 2, true);
-    view.setUint16(34, 16, true);
-    writeString(36, "data");
-    view.setUint32(40, numSamples * 2, true);
-
-    let offset = 44;
-    for (let i = 0; i < binary.length; i += 2) {
-      const sample = binary.charCodeAt(i) | (binary.charCodeAt(i + 1) << 8);
-      view.setInt16(offset, sample, true);
-      offset += 2;
-    }
-
-    const blob = new Blob([buffer], { type: "audio/wav" });
-    return URL.createObjectURL(blob);
-  };
-
   const stopAllAudio = () => {
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       window.speechSynthesis.cancel();
@@ -372,8 +335,10 @@ export default function LhwFieldView() {
 
     const cfg = LANG_VOICE_CONFIG[targetLang];
 
-    // 1. Same SpeechSynthesisUtterance flow for all three languages (en, ur, sd)
-    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+    const tryBrowserSpeech = () => {
+      if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+        return false;
+      }
       const voices = window.speechSynthesis.getVoices();
       const matchedVoice = voices.find((v) =>
         cfg.codes.some((code) =>
@@ -381,24 +346,37 @@ export default function LhwFieldView() {
         )
       );
 
+      const utterance = new SpeechSynthesisUtterance(textToSpeak);
       if (matchedVoice) {
-        const utterance = new SpeechSynthesisUtterance(textToSpeak);
         utterance.voice = matchedVoice;
-        utterance.lang = matchedVoice.lang || cfg.fallbackLang;
-        utterance.rate = cfg.rate;
-        utterance.pitch = cfg.pitch;
-        utterance.volume = cfg.volume;
-        utterance.onend = () => setSpeakingId(null);
-        utterance.onerror = () => setSpeakingId(null);
-
-        setSpeakingId(recordId);
-        window.speechSynthesis.speak(utterance);
-        return;
+        utterance.lang = matchedVoice.lang;
+      } else {
+        utterance.lang = cfg.fallbackLang;
       }
+      utterance.rate = cfg.rate;
+      utterance.pitch = cfg.pitch;
+      utterance.volume = cfg.volume;
+      utterance.onend = () => setSpeakingId(null);
+      utterance.onerror = () => {
+        setSpeakingId(null);
+        setDietNotice(t.noVoiceNotice);
+      };
+
+      setSpeakingId(recordId);
+      window.speechSynthesis.speak(utterance);
+      return true;
+    };
+
+    // 1. For English, use browser SpeechSynthesis directly
+    if (targetLang === "en") {
+      if (!tryBrowserSpeech()) {
+        setDietNotice(t.noVoiceNotice);
+      }
+      return;
     }
 
-    // 2. Fallback for Urdu & Sindhi when no local browser voice is installed
-    if ((targetLang === "ur" || targetLang === "sd") && isOnline) {
+    // 2. For Urdu & Sindhi, try /api/speak-plan first when online
+    if (isOnline) {
       setSpeakingId(recordId);
       try {
         const res = await fetch("/api/speak-plan", {
@@ -407,36 +385,35 @@ export default function LhwFieldView() {
           body: JSON.stringify({ text: textToSpeak, lang: targetLang }),
         });
         const data = await res.json();
-        if (!res.ok || !data.audioBase64) {
-          setSpeakingId(null);
-          setDietNotice(t.noVoiceNotice);
+
+        if (res.ok && data.audioBase64) {
+          const mimeType = data.mimeType || "audio/mpeg";
+          const audio = new Audio(`data:${mimeType};base64,${data.audioBase64}`);
+          audio.playbackRate = cfg.rate;
+          audio.volume = cfg.volume;
+          audioRef.current = audio;
+          audio.onended = () => {
+            setSpeakingId(null);
+          };
+          audio.onerror = () => {
+            setSpeakingId(null);
+            if (!tryBrowserSpeech()) {
+              setDietNotice(t.noVoiceNotice);
+            }
+          };
+          await audio.play();
           return;
         }
-
-        const wavUrl = pcmBase64ToWavUrl(data.audioBase64, 24000);
-        const audio = new Audio(wavUrl);
-        audio.playbackRate = cfg.rate;
-        audio.volume = cfg.volume;
-        audioRef.current = audio;
-        audio.onended = () => {
-          URL.revokeObjectURL(wavUrl);
-          setSpeakingId(null);
-        };
-        audio.onerror = () => {
-          URL.revokeObjectURL(wavUrl);
-          setSpeakingId(null);
-          setDietNotice(t.noVoiceNotice);
-        };
-        await audio.play();
-        return;
       } catch {
-        setSpeakingId(null);
-        setDietNotice(t.noVoiceNotice);
-        return;
+        // Fall through to browser speechSynthesis fallback
       }
     }
 
-    setDietNotice(t.noVoiceNotice);
+    // 3. Fallback to browser SpeechSynthesis if offline or /api/speak-plan fails
+    if (!tryBrowserSpeech()) {
+      setSpeakingId(null);
+      setDietNotice(t.noVoiceNotice);
+    }
   };
 
   const handleGenerateDietPlan = async (rec: ChildRecord) => {
