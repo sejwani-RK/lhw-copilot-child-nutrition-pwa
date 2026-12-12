@@ -31,4 +31,4 @@ In rural districts of Sindh (Tharparkar, Umerkot, Badin, Sanghar), **Lady Health
 
 1. **Clone the repository:**
    ```bash
-   git clone (https://github.com/sejwani-RK/lhw-copilot-child-nutrition-pwa)
+   git clone [https://github.com/sejwani-RK/lhw-copilot-child-nutrition-pwa.git](https://github.com/sejwani-RK/lhw-copilot-child-nutrition-pwa.git)cd lhw-copilot-child-nutrition-pwa
