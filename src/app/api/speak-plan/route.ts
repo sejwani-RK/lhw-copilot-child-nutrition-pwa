@@ -1,135 +1,74 @@
 import { NextRequest, NextResponse } from "next/server";
-import { EdgeTTS } from "edge-tts-universal";
-import { spawn } from "node:child_process";
-import {
-  EDGE_VOICES,
-  ESPEAK_VOICES,
-  SpeechLang,
-  isSpeechLang,
-  textForNeuralVoice,
-} from "@/lib/speech";
+import { UniversalEdgeTTS } from "edge-tts-universal";
+import { sindhiToUrduReadable } from "@/lib/speech";
 
-const MAX_CHARS = 4000;
+type Lang = "en" | "ur" | "sd";
 
-type SpeechResult = {
-  audio: Buffer;
-  mimeType: string;
-  engine: string;
-  voice: string;
+const VOICES: Record<Lang, string> = {
+  en: process.env.TTS_VOICE_EN?.trim() || "en-US-EmmaMultilingualNeural",
+  ur: process.env.TTS_VOICE_UR?.trim() || "ur-PK-UzmaNeural",
+  sd: process.env.TTS_VOICE_SD?.trim() || "ur-PK-UzmaNeural",
 };
 
-/** Online neural voice (Microsoft Edge read-aloud). */
-async function synthesizeWithEdge(
-  text: string,
-  lang: SpeechLang
-): Promise<SpeechResult> {
-  const voice =
-    process.env[`TTS_VOICE_${lang.toUpperCase()}`]?.trim() || EDGE_VOICES[lang];
-  const tts = new EdgeTTS(textForNeuralVoice(text, lang), voice, {
-    rate: lang === "en" ? "+0%" : "-8%",
-    pitch: "+0Hz",
-  });
-  const result = await Promise.race([
-    tts.synthesize(),
-    new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error("Edge TTS timed out")), 12000)
-    ),
-  ]);
-  const arrayBuffer = await result.audio.arrayBuffer();
-  if (!arrayBuffer || arrayBuffer.byteLength === 0) {
-    throw new Error("Edge TTS returned empty audio");
-  }
-  return {
-    audio: Buffer.from(arrayBuffer),
-    mimeType: "audio/mpeg",
-    engine: "edge-neural",
-    voice,
-  };
-}
-
-/**
- * Offline fallback for self-hosted / clinic-laptop deployments: espeak-ng has
- * native Urdu and Sindhi voices. Silently unavailable on hosts without it
- * (e.g. Vercel), in which case the client falls back to browser speech.
- */
-function synthesizeWithEspeak(
-  text: string,
-  lang: SpeechLang
-): Promise<SpeechResult> {
-  const voice = ESPEAK_VOICES[lang];
-  return new Promise((resolve, reject) => {
-    const proc = spawn(
-      "espeak-ng",
-      ["-v", voice, "-s", lang === "en" ? "160" : "140", "--stdout"],
-      { stdio: ["pipe", "pipe", "ignore"] }
-    );
-    const chunks: Buffer[] = [];
-    proc.on("error", reject);
-    proc.stdout.on("data", (c: Buffer) => chunks.push(c));
-    proc.on("close", (code) => {
-      const audio = Buffer.concat(chunks);
-      if (code === 0 && audio.byteLength > 44) {
-        resolve({ audio, mimeType: "audio/wav", engine: "espeak-ng", voice });
-      } else {
-        reject(new Error(`espeak-ng exited with code ${code}`));
-      }
-    });
-    proc.stdin.end(text, "utf8");
-  });
+function isLang(v: unknown): v is Lang {
+  return v === "en" || v === "ur" || v === "sd";
 }
 
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
-    const text = typeof body?.text === "string" ? body.text.trim() : "";
+    const rawText = typeof body?.text === "string" ? body.text.trim() : "";
     const lang = body?.lang;
 
-    if (!text || !isSpeechLang(lang)) {
+    if (!rawText || !isLang(lang)) {
       return NextResponse.json(
-        { error: "text and lang ('en' | 'ur' | 'sd') are required" },
+        { error: "Valid 'text' and 'lang' ('en' | 'ur' | 'sd') are required" },
         { status: 400 }
       );
     }
 
-    const safeText = text.slice(0, MAX_CHARS);
-    const errors: string[] = [];
-    let result: SpeechResult | null = null;
+    const boundedText = rawText.slice(0, 2500);
+    const spokenText =
+      lang === "sd" ? sindhiToUrduReadable(boundedText) : boundedText;
+    const voice = VOICES[lang];
 
-    if (process.env.TTS_DISABLE_EDGE !== "1") {
-      try {
-        result = await synthesizeWithEdge(safeText, lang);
-      } catch (err) {
-        errors.push(`edge: ${err instanceof Error ? err.message : err}`);
-      }
-    }
+    const tts = new UniversalEdgeTTS(spokenText, voice, {
+      rate: lang === "en" ? "+0%" : "-8%",
+      pitch: "+0Hz",
+    });
 
-    if (!result) {
-      try {
-        result = await synthesizeWithEspeak(safeText, lang);
-      } catch (err) {
-        errors.push(`espeak: ${err instanceof Error ? err.message : err}`);
-      }
-    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const result = await Promise.race([
+      tts.synthesize(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("UniversalEdgeTTS timed out")),
+          10000
+        );
+      }),
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
 
-    if (!result) {
-      console.error("Speak-plan TTS error:", errors.join(" | "));
+    const arrayBuffer = await result.audio.arrayBuffer();
+    if (!arrayBuffer || arrayBuffer.byteLength === 0) {
       return NextResponse.json(
-        { error: "No speech engine available", details: errors },
+        { error: "UniversalEdgeTTS returned empty audio" },
         { status: 502 }
       );
     }
 
     return NextResponse.json({
-      audioBase64: result.audio.toString("base64"),
-      mimeType: result.mimeType,
-      engine: result.engine,
-      voice: result.voice,
+      audioBase64: Buffer.from(arrayBuffer).toString("base64"),
+      mimeType: "audio/mpeg",
+      engine: "universal-edge-tts",
+      voice,
       lang,
     });
   } catch (error: unknown) {
     const message =
-      error instanceof Error ? error.message : "Failed to synthesize speech";
-    console.error("Speak-plan TTS error:", message);
-    return NextResponse.json({ error: message }, { status: 500 });
+      error instanceof Error ? error.message : "Speech synthesis failed";
+    console.error("UniversalEdgeTTS route error:", message);
+    return NextResponse.json({ error: message }, { status: 502 });
   }
 }
