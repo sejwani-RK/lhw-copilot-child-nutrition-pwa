@@ -1,36 +1,35 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# 🩺 Sindh LHW Nutrition Copilot
+**Offline-First AI Field Screening, MUAC Triage & Trilingual Audio Guidance for Rural Sindh**
 
-## Getting Started
+[![Next.js](https://img.shields.io/badge/Next.js-App_Router-black?logo=next.js)](https://nextjs.org/)
+[![Firebase](https://img.shields.io/badge/Firebase-Firestore_Offline-FFCA28?logo=firebase&logoColor=black)](https://firebase.google.com/)
+[![Google Gemini](https://img.shields.io/badge/AI-Google_Gemini_SDK-4285F4?logo=google&logoColor=white)](https://ai.google.dev/)
 
-First, run the development server:
+## 🌍 The Problem
+In rural districts of Sindh (Tharparkar, Umerkot, Badin, Sanghar), **Lady Health Workers (LHWs)** serve as the frontline defense against child malnutrition. However, field visits face four major bottlenecks:
+1. **Unreliable Connectivity:** Weak or absent cellular data in remote *goths* (villages) interrupts cloud apps.
+2. **Paper Register Delays:** Manual data entry slows down household visits and delays district-level reporting.
+3. **Language & Literacy Barriers:** Caregivers need affordable, locally sourced meal guidance spoken aloud in **Sindhi** or **Urdu**, not just English text.
+4. **Slow Escalation:** District health supervisors often receive malnutrition metrics weeks late rather than in real time.
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
-```
+## 💡 Our Solution
+**Sindh LHW Nutrition Copilot** is an offline-first Progressive Web App (PWA) connecting frontline health workers directly to district supervisors:
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+* **⚡ Instant WHO MUAC Triage:** Live color-coded classification (`RED` < 11.5 cm SAM, `YELLOW` 11.5–12.4 cm MAM, `GREEN` ≥ 12.5 cm Normal) with immediate clinical referral guidance.
+* **📷 AI Paper Health Card OCR:** Snap a photo of a handwritten register/health card; Gemini extracts child name, age, weight, MUAC, and notes in seconds.
+* **🗣️ Trilingual Diet Plans + Audio (`EN` / `اردو` / `سنڌي`):** Generates culturally tailored Sindh nutrition plans (using local staples like *bajra*, *moong daal*, *khichdi*, and eggs) with multi-language voice playback and client-side audio caching.
+* **📶 Offline-First Firestore Sync:** Saves screenings locally when offline (`Queued Offline`) and automatically syncs to Firestore once connectivity returns (`Synced`).
+* **📊 District Supervisor Dashboard (`/supervisor`):** Live KPIs, district filtering, CSV exports, and AI-generated district action briefs.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## 🛠️ Tech Stack
+* **Frontend:** Next.js (App Router), TypeScript, Tailwind CSS, Lucide Icons
+* **Offline Database & Real-Time Sync:** Firebase Firestore (`persistentLocalCache`)
+* **Multimodal AI & Generation:** Google GenAI SDK (`@google/genai`)
+* **Trilingual Speech Pipeline:** Custom Sindhi-to-Urdu phonetic mapping (`src/lib/speech.ts`), server TTS API (`/api/speak-plan`), and browser `speechSynthesis` fallback
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## 🚀 Local Setup
 
-## Learn More
-
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+1. **Clone the repository:**
+   ```bash
+   git clone [https://github.com/](https://github.com/)<your-username>/<your-repo-name>.git
+   cd <your-repo-name>
